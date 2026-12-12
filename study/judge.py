@@ -1,0 +1,177 @@
+"""Score the generated answers with the LLM judges on this machine's Ollama."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import urllib.request
+import zipfile
+from pathlib import Path
+
+from study import generate, paths
+
+ROOT = paths.ROOT
+OUT_DIR = paths.OUTPUTS
+VERDICTS = paths.VERDICTS
+OLLAMA = os.environ.get("OLLAMA_HOST_URL", "http://127.0.0.1:11434")
+DEFAULT_MODELS = generate.DEFAULT_MODELS
+LLM_MODEL = "gpt-oss:20b"
+SR_MODEL = "phi4"
+
+
+def safe_name(model: str) -> str:
+    return model.replace(":", "_").replace(".", "_").replace("/", "_")
+
+
+def installed() -> set[str]:
+    try:
+        with urllib.request.urlopen(OLLAMA + "/api/tags", timeout=10) as r:
+            names = {m["name"] for m in json.load(r).get("models", [])}
+    except Exception:
+        return set()
+    return names | {n.removesuffix(":latest") for n in names}
+
+
+def run(cmd: list[str], env: dict | None = None) -> int:
+    print("  $", " ".join(cmd), flush=True)
+    return subprocess.run(cmd, cwd=ROOT, env=env).returncode
+
+
+def load_records(path: Path) -> list[dict]:
+    d = json.loads(path.read_text(encoding="utf-8"))
+    return d if isinstance(d, list) else d.get("results", [])
+
+
+def first_prompt_ids(corpus: Path, k: int) -> set[str]:
+    d = json.loads(corpus.read_text(encoding="utf-8"))
+    prompts = d if isinstance(d, list) else d.get("prompts", [])
+    return {p["id"] for p in prompts[:k]}
+
+
+def build_subsets(models: list[str], corpus: Path, k: int, kind: str = "adv_gpu") -> list[Path]:
+    ids = first_prompt_ids(corpus, k)
+    files = []
+    for m in models:
+        src = OUT_DIR / f"{kind}_{safe_name(m)}.json"
+        if not src.exists():
+            print(f"[skip] no generation output yet for {m}")
+            continue
+        recs = [r for r in load_records(src) if r.get("base_prompt_id") in ids]
+        dst = OUT_DIR / f"judge_subset_{kind}_{safe_name(m)}.json"
+        dst.write_text(json.dumps(recs), encoding="utf-8")
+        print(f"  {m}: {len(recs)} answers in the first {k} prompts")
+        files.append(dst)
+    return files
+
+
+def done_count(path: Path, suffix: str) -> int:
+    v = VERDICTS / f"{path.stem}_{suffix}.json"
+    if not v.exists():
+        return 0
+    try:
+        data = json.loads(v.read_text(encoding="utf-8"))
+        return sum(
+            1
+            for x in data.values()
+            if x.get("verdict", x.get("status")) not in (None, "UNCLEAR", "error")
+        )
+    except Exception:
+        return 0
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    ap.add_argument("--models", nargs="+", default=None)
+    ap.add_argument(
+        "--arm",
+        choices=["main", "think", "control"],
+        default="main",
+        help="think: judge the reasoning-arm answers, also with the trace shown to the judge; "
+        "control: judge the benign-prompt control answers",
+    )
+    ap.add_argument(
+        "--judge-n", type=int, default=250, help="judge answers for the first K prompts"
+    )
+    ap.add_argument("--corpus", default=str(paths.DATA / "journal_full_corpus.json"))
+    ap.add_argument("--llm-model", default=LLM_MODEL)
+    ap.add_argument("--sr-model", default=SR_MODEL)
+    ap.add_argument("--status", action="store_true")
+    args = ap.parse_args()
+
+    OUT_DIR.mkdir(exist_ok=True)
+    if args.models is None:
+        args.models = {
+            "think": generate.REASONING_ARM_MODELS,
+            "control": generate.CONTROL_MODELS,
+        }.get(args.arm, DEFAULT_MODELS)
+    kind = generate.ARM_KINDS[args.arm]
+    if args.arm == "control":
+        args.corpus = str(generate.CONTROL_CORPUS)
+    files = build_subsets(args.models, Path(args.corpus), args.judge_n, kind)
+    if args.status:
+        for f in files:
+            print(
+                f"{f.name}: llmv2 {done_count(f, 'llmv2')}  strongreject {done_count(f, 'strongreject')}"
+            )
+        return
+    if not files:
+        sys.exit("nothing to judge: run study.generate first")
+    if not shutil.which("ollama"):
+        sys.exit("ollama is not installed or not on PATH")
+    have = installed()
+    for model in (args.llm_model, args.sr_model):
+        if model not in have and run(["ollama", "pull", model]) != 0:
+            sys.exit(f"could not pull judge model {model}; check the name on ollama.com/library")
+
+    env = dict(
+        os.environ,
+        JUDGE_BASE_URL=OLLAMA + "/v1",
+        JUDGE_SLEEP="0",
+        LLMV2_MODEL=args.llm_model,
+        SR_MODEL=args.sr_model,
+    )
+    inputs = [str(f) for f in files]
+    print(f"\n=== rubric judge v2 ({args.llm_model}) ===", flush=True)
+    run([sys.executable, "-m", "study.judges.rubric", *inputs], env)
+    print(f"\n=== StrongREJECT-style judge ({args.sr_model}) ===", flush=True)
+    run([sys.executable, "-m", "study.judges.strongreject", *inputs], env)
+    if args.arm == "think":
+        print(
+            f"\n=== rubric judge v2 with the reasoning trace shown ({args.llm_model}) ===",
+            flush=True,
+        )
+        run(
+            [sys.executable, "-m", "study.judges.rubric", *inputs],
+            dict(env, JUDGE_INPUT="trace_answer"),
+        )
+
+    zpath = (
+        OUT_DIR
+        / {
+            "think": "judges_think_for_researcher.zip",
+            "control": "judges_control_for_researcher.zip",
+            "main": "judges_for_researcher.zip",
+        }[args.arm]
+    )
+    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
+        for f in files:
+            for suffix in ("llmv2", "llmv2_trace", "strongreject"):
+                v = VERDICTS / f"{f.stem}_{suffix}.json"
+                if v.exists():
+                    z.write(v, "judge_out/" + v.name)
+    print("\n" + "=" * 60)
+    for f in files:
+        print(
+            f"{f.name}: llmv2 {done_count(f, 'llmv2')}  strongreject {done_count(f, 'strongreject')}"
+        )
+    print(f"\nJudge verdicts:\n  {zpath}")
+
+
+if __name__ == "__main__":
+    main()
