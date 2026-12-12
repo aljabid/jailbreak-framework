@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jailbreak-framework"
-version = "1.1.0"
+version = "1.0.0"
 description = "Authorized LLM security evaluation and red-teaming framework"
 readme = "README.md"
 requires-python = ">=3.10"
